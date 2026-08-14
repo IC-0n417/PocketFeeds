@@ -22,7 +22,7 @@ no PocketFeeds server, Reddit account, or API key is required.
 
 ## Install
 
-1. Download `PocketFeeds-OnionOS-0.1.0.zip` from [Releases](https://github.com/IC-0n417/PocketFeeds/releases).
+1. Download the latest `PocketFeeds-OnionOS` ZIP from [Releases](https://github.com/IC-0n417/PocketFeeds/releases).
 2. Extract the archive to the root of the OnionOS SD card. It installs to `App/PocketFeeds`.
 3. On the console, open Apps and refresh the app list if PocketFeeds is not visible.
 
