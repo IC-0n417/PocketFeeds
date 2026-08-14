@@ -1,6 +1,6 @@
 # Build output
 /pocketfeeds
-/pocketfeeds.test-linux
+/*.test-linux
 /release/
 
 # Runtime state (never commit user data or logs)

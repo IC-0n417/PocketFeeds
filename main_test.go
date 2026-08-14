@@ -511,6 +511,91 @@ func TestRateLimitStopsAfterFirstEndpoint(t *testing.T) {
 	}
 }
 
+func TestForcedRefreshReportsCachedFallbackAndCooldown(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer server.Close()
+	directory := t.TempDir()
+	client := newFeedClient(directory)
+	client.baseURL, client.curlPath = server.URL, ""
+	client.saveCache("MiyooMini", "hot", []post{{ID: "t3_cached", Subreddit: "MiyooMini", Title: "Cached"}})
+
+	posts, cached, err := client.fetch("MiyooMini", "hot", true)
+	if !cached || len(posts) != 1 || err == nil || !strings.Contains(err.Error(), "SHOWING CACHE") || requests != 1 {
+		t.Fatalf("first refresh posts=%d cached=%v requests=%d err=%v", len(posts), cached, requests, err)
+	}
+	posts, cached, err = client.fetch("MiyooMini", "hot", true)
+	if !cached || len(posts) != 1 || err == nil || !strings.Contains(err.Error(), "RATE LIMIT") || requests != 1 {
+		t.Fatalf("cooldown posts=%d cached=%v requests=%d err=%v", len(posts), cached, requests, err)
+	}
+}
+
+func TestCacheNeedsRefreshUsesAge(t *testing.T) {
+	directory := t.TempDir()
+	client := newFeedClient(directory)
+	path := client.cachePath("MiyooMini", "hot")
+	data, err := json.Marshal(cacheFile{Version: cacheVersion, FetchedAt: time.Now().Add(-autoRefreshAge - time.Minute), Posts: []post{{ID: "t3_old"}}})
+	if err != nil || os.WriteFile(path, data, 0600) != nil {
+		t.Fatal("could not write old cache")
+	}
+	if !client.cacheNeedsRefresh("MiyooMini", "hot", autoRefreshAge) {
+		t.Fatal("old cache was not marked for refresh")
+	}
+	client.saveCache("MiyooMini", "hot", []post{{ID: "t3_fresh"}})
+	if client.cacheNeedsRefresh("MiyooMini", "hot", autoRefreshAge) {
+		t.Fatal("fresh cache was marked for refresh")
+	}
+}
+
+func TestEmbedTreeResolutionHasPerThreadAndSessionBudgets(t *testing.T) {
+	requests := 0
+	client := newFeedClient(t.TempDir())
+	client.curlPath = ""
+	client.http = &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		requests++
+		id := strings.Trim(strings.TrimSuffix(request.URL.Path, "/"), "/")
+		id = id[strings.LastIndex(id, "/")+1:]
+		body := fmt.Sprintf(`{"id":"t1_%s","parent_id":"t3_post"}`, id)
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
+	})}
+	p := post{ID: "t3_post", Link: "https://old.reddit.com/r/test/comments/post/thread/"}
+	comments := make([]comment, 10)
+	for index := range comments {
+		comments[index] = comment{ID: fmt.Sprintf("t1_c%d", index), Text: "comment"}
+	}
+	for run := 0; run < 3; run++ {
+		client.resolveCommentTree(p, comments)
+	}
+	if requests != maxSessionEmbeds || requests > maxTreeEmbedCalls*2 {
+		t.Fatalf("embed requests=%d per-tree=%d session=%d", requests, maxTreeEmbedCalls, maxSessionEmbeds)
+	}
+}
+
+func TestStartQueuesAsynchronousRefresh(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/atom+xml")
+		_, _ = fmt.Fprint(w, testAtom)
+	}))
+	defer server.Close()
+	client := newFeedClient(t.TempDir())
+	client.baseURL, client.curlPath = server.URL, ""
+	a := &app{client: client, subreddits: []string{"MiyooMini"}, posts: []post{{ID: "t3_cached"}}}
+	if !a.handle(inputEvent{code: keyEnter}) || !a.refreshingFeed || a.status != "REFRESHING..." {
+		t.Fatalf("refreshing=%v status=%q", a.refreshingFeed, a.status)
+	}
+	select {
+	case result := <-a.feedRefreshResult:
+		if result.err != nil || len(result.posts) != 1 {
+			t.Fatalf("posts=%d err=%v", len(result.posts), result.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("refresh did not complete")
+	}
+}
+
 func TestCurlFallbackAfterForbidden(t *testing.T) {
 	if os.Getenv("GOOS") == "windows" {
 		t.Skip("shell helper is POSIX-only")

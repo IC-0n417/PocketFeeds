@@ -24,6 +24,7 @@ import (
 	stdsort "sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode"
@@ -33,15 +34,18 @@ const (
 	screenWidth       = 640
 	screenHeight      = 480
 	bytesPerPixel     = 4
-	version           = "0.1.0"
-	userAgent         = "PocketFeeds/0.1.0 (Miyoo Mini Plus; read-only Reddit client; contact: github.com/IC-0n417)"
+	version           = "0.1.1"
+	userAgent         = "PocketFeeds/0.1.1 (Miyoo Mini Plus; read-only Reddit client; contact: github.com/IC-0n417)"
 	maxFeedBytes      = 2 << 20
 	maxThreadBytes    = 5 << 20
 	maxMediaBytes     = 4 << 20
 	maxEmbedBytes     = 384 << 10
 	maxFeedPosts      = 500
 	maxCacheAge       = 24 * time.Hour
+	autoRefreshAge    = 30 * time.Minute
 	minFetchGap       = 30 * time.Second
+	maxTreeEmbedCalls = 4
+	maxSessionEmbeds  = 8
 	cacheVersion      = 4
 	sidebarWidth      = 148
 	contentLeft       = sidebarWidth
@@ -145,6 +149,13 @@ type feedMoreResult struct {
 	posts     []post
 	added     int
 	hasMore   bool
+	err       error
+}
+
+type feedRefreshResult struct {
+	subreddit string
+	sort      string
+	posts     []post
 	err       error
 }
 
@@ -942,22 +953,35 @@ func (fb *framebuffer) drawThumbnail(x, y int, thumb *thumbnailImage) {
 }
 
 type feedClient struct {
-	http       *http.Client
-	directory  string
-	baseURL    string
-	curlPath   string
-	lastFetch  map[string]time.Time
-	retryAfter time.Time
+	http        *http.Client
+	directory   string
+	baseURL     string
+	curlPath    string
+	lastFetch   map[string]time.Time
+	retryAfter  time.Time
+	budgetMu    sync.Mutex
+	embedBudget int
 }
 
 func newFeedClient(directory string) *feedClient {
 	return &feedClient{
-		http:      &http.Client{Timeout: 18 * time.Second, CheckRedirect: safeRedirect},
-		directory: directory,
-		baseURL:   "https://www.reddit.com",
-		curlPath:  "/mnt/SDCARD/.tmp_update/bin/curl",
-		lastFetch: make(map[string]time.Time),
+		http:        &http.Client{Timeout: 18 * time.Second, CheckRedirect: safeRedirect},
+		directory:   directory,
+		baseURL:     "https://www.reddit.com",
+		curlPath:    "/mnt/SDCARD/.tmp_update/bin/curl",
+		lastFetch:   make(map[string]time.Time),
+		embedBudget: maxSessionEmbeds,
 	}
+}
+
+func (c *feedClient) takeEmbedBudget() bool {
+	c.budgetMu.Lock()
+	defer c.budgetMu.Unlock()
+	if c.embedBudget <= 0 {
+		return false
+	}
+	c.embedBudget--
+	return true
 }
 
 func safeContentType(value string) string {
@@ -1328,57 +1352,39 @@ func orderCommentTree(comments []comment, postID string) []comment {
 
 func (c *feedClient) resolveCommentTree(p post, comments []comment) ([]comment, bool) {
 	resolved := append([]comment(nil), comments...)
-	type parentResult struct {
-		index  int
-		parent string
-		ok     bool
-	}
-	jobs := make(chan int)
-	results := make(chan parentResult, len(resolved))
-	workers := 4
-	if len(resolved) < workers {
-		workers = len(resolved)
-	}
-	for worker := 0; worker < workers; worker++ {
-		go func() {
-			for index := range jobs {
-				endpoint, err := commentEmbedURL(p.Link, resolved[index].ID)
-				if err != nil {
-					results <- parentResult{index: index}
-					continue
-				}
-				body, err := c.fetchEmbedTail(endpoint)
-				if err != nil {
-					results <- parentResult{index: index}
-					continue
-				}
-				parent, ok := parentFromEmbed(body, resolved[index].ID)
-				if ok && parent == "" {
-					parent = normalizedThingID(p.ID)
-				}
-				results <- parentResult{index: index, parent: parent, ok: ok}
-			}
-		}()
-	}
 	indexes := make([]int, 0, len(resolved))
 	for index := range resolved {
-		if index < 20 && resolved[index].ParentID == "" {
+		if len(indexes) < maxTreeEmbedCalls && resolved[index].ParentID == "" {
 			indexes = append(indexes, index)
 		}
 	}
-	go func() {
-		for _, index := range indexes {
-			jobs <- index
-		}
-		close(jobs)
-	}()
 	changed := false
-	for completed := 0; completed < len(indexes); completed++ {
-		result := <-results
-		if result.ok {
-			resolved[result.index].ParentID = result.parent
-			changed = true
+	requests := 0
+	for _, index := range indexes {
+		if !c.takeEmbedBudget() {
+			break
 		}
+		requests++
+		endpoint, err := commentEmbedURL(p.Link, resolved[index].ID)
+		if err != nil {
+			continue
+		}
+		body, err := c.fetchEmbedTail(endpoint)
+		if err != nil {
+			// One failed embed request is enough evidence that this fallback is
+			// unavailable. Stop immediately instead of spending Reddit's request
+			// limit on the rest of the thread.
+			break
+		}
+		parent, ok := parentFromEmbed(body, resolved[index].ID)
+		if !ok {
+			continue
+		}
+		if parent == "" {
+			parent = normalizedThingID(p.ID)
+		}
+		resolved[index].ParentID = parent
+		changed = true
 	}
 	if changed {
 		assignCommentDepths(resolved, p.ID)
@@ -1391,7 +1397,7 @@ func (c *feedClient) resolveCommentTree(p post, comments []comment) ([]comment, 
 			nested++
 		}
 	}
-	log.Printf("comment tree source=embed comments=%d resolved=%t nested=%d", len(resolved), changed, nested)
+	log.Printf("comment tree source=embed comments=%d lookups=%d resolved=%t nested=%d", len(resolved), requests, changed, nested)
 	return resolved, changed
 }
 
@@ -1656,6 +1662,14 @@ func (c *feedClient) cacheNeedsExpansion(subreddit, sort string) bool {
 	return err == nil && partial && time.Since(fetchedAt) < maxCacheAge
 }
 
+func (c *feedClient) cacheNeedsRefresh(subreddit, sort string, age time.Duration) bool {
+	_, fetchedAt, _, err := c.loadCache(subreddit, sort)
+	if err != nil || fetchedAt.IsZero() {
+		return false
+	}
+	return time.Since(fetchedAt) >= age
+}
+
 func ordinarySubreddits(subreddits []string) []string {
 	result := make([]string, 0, len(subreddits))
 	seen := make(map[string]bool)
@@ -1790,6 +1804,9 @@ func (c *feedClient) fetch(subreddit, sort string, force bool) ([]post, bool, er
 	}
 	if time.Now().Before(c.retryAfter) {
 		if cacheErr == nil {
+			if force {
+				return cached, true, errors.New("RATE LIMIT - SHOWING CACHE")
+			}
 			return cached, true, nil
 		}
 		return nil, false, fmt.Errorf("SERVICE PAUSED UNTIL %s", c.retryAfter.Format("15:04"))
@@ -1797,6 +1814,10 @@ func (c *feedClient) fetch(subreddit, sort string, force bool) ([]post, bool, er
 	requestKey := strings.ToLower(subreddit) + ":" + sort
 	if last := c.lastFetch[requestKey]; !last.IsZero() && time.Since(last) < minFetchGap {
 		if cacheErr == nil {
+			if force {
+				remaining := int((minFetchGap-time.Since(last))/time.Second) + 1
+				return cached, true, fmt.Errorf("WAIT %d SEC - SHOWING CACHE", remaining)
+			}
 			return cached, true, nil
 		}
 		return nil, false, errors.New("PLEASE WAIT 30 SECONDS")
@@ -1889,6 +1910,9 @@ func (c *feedClient) fetch(subreddit, sort string, force bool) ([]post, bool, er
 		return posts, false, nil
 	}
 	if cacheErr == nil {
+		if force && lastErr != nil {
+			return cached, true, fmt.Errorf("%v - SHOWING CACHE", lastErr)
+		}
 		return cached, true, nil
 	}
 	if lastErr == nil {
@@ -2001,6 +2025,8 @@ type app struct {
 	loadingMore       bool
 	feedHasMore       bool
 	feedMoreResults   chan feedMoreResult
+	refreshingFeed    bool
+	feedRefreshResult chan feedRefreshResult
 	communities       bool
 	communitySelected int
 	comments          []comment
@@ -2101,6 +2127,36 @@ func (a *app) load(force bool) bool {
 		a.status += " - CACHED"
 	}
 	a.queueAllThumbnails()
+	if cached && !force && a.client.cacheNeedsRefresh(a.subreddits[a.subIndex], sorts[a.sortIndex], autoRefreshAge) {
+		a.queueFeedRefresh(true)
+	}
+	return true
+}
+
+func (a *app) queueFeedRefresh(background bool) bool {
+	if a.client == nil || a.searchMode || a.detail {
+		return false
+	}
+	if a.refreshingFeed || a.loadingMore {
+		if !background {
+			a.status = "NETWORK REQUEST IN PROGRESS"
+		}
+		return false
+	}
+	if a.feedRefreshResult == nil {
+		a.feedRefreshResult = make(chan feedRefreshResult, 1)
+	}
+	subreddit, sort := a.subreddits[a.subIndex], sorts[a.sortIndex]
+	a.refreshingFeed = true
+	if background {
+		a.status = fmt.Sprintf("%d POSTS - REFRESHING", len(a.posts))
+	} else {
+		a.status = "REFRESHING..."
+	}
+	go func() {
+		posts, _, err := a.client.fetch(subreddit, sort, true)
+		a.feedRefreshResult <- feedRefreshResult{subreddit: subreddit, sort: sort, posts: posts, err: err}
+	}()
 	return true
 }
 
@@ -2381,7 +2437,7 @@ func (a *app) queueCommentTree(p post, comments []comment) {
 }
 
 func (a *app) requestMore() bool {
-	if a.client == nil || a.searchMode || a.loadingMore || !a.feedHasMore || len(a.posts) == 0 {
+	if a.client == nil || a.searchMode || a.loadingMore || a.refreshingFeed || !a.feedHasMore || len(a.posts) == 0 {
 		return false
 	}
 	subreddit, sort := a.subreddits[a.subIndex], sorts[a.sortIndex]
@@ -3368,10 +3424,10 @@ func (a *app) handle(e inputEvent) bool {
 		if len(a.posts) > 0 {
 			a.openThread()
 		} else {
-			a.load(true)
+			a.queueFeedRefresh(false)
 		}
 	case keyEnter:
-		a.load(true)
+		a.queueFeedRefresh(false)
 	case keyLeftAlt:
 		a.openThread()
 	case keyLeftCtrl, keyEsc:
@@ -3530,6 +3586,31 @@ func main() {
 				a.mediaFailed[result.url] = true
 			}
 			if a.detail {
+				a.render()
+			}
+		case result := <-a.feedRefreshResult:
+			a.refreshingFeed = false
+			currentSubreddit, currentSort := a.subreddits[a.subIndex], sorts[a.sortIndex]
+			if strings.EqualFold(result.subreddit, currentSubreddit) && result.sort == currentSort && !a.searchMode && !a.detail {
+				if result.err != nil {
+					a.status = truncate(result.err.Error(), 60)
+				} else {
+					selectedID := ""
+					if a.selected >= 0 && a.selected < len(a.posts) {
+						selectedID = postIdentity(a.posts[a.selected])
+					}
+					a.posts = result.posts
+					a.selected = 0
+					for index, entry := range a.posts {
+						if selectedID != "" && postIdentity(entry) == selectedID {
+							a.selected = index
+							break
+						}
+					}
+					a.feedHasMore = len(a.posts) > 0 && len(a.posts) < maxFeedPosts
+					a.status = fmt.Sprintf("%d POSTS - UPDATED", len(a.posts))
+					a.queueAllThumbnails()
+				}
 				a.render()
 			}
 		case result := <-a.feedMoreResults:
