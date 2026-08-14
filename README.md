@@ -7,12 +7,10 @@ no PocketFeeds server, Reddit account, or API key is required.
 ## What works
 
 - Home, Popular, and saved subreddit feeds
-- Hot, New, and Top sorting
 - Add any public subreddit to the local sidebar
 - Search public Reddit posts
 - Text, link, image, and gallery posts
 - Public comments with threaded replies when Reddit provides the relationship data
-- Automatic feed pagination, local cache, and a movable reading magnifier
 
 ## Current limitations
 
