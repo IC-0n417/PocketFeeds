@@ -1,0 +1,17 @@
+# Build output
+/pocketfeeds
+/pocketfeeds.test-linux
+/release/
+
+# Runtime state (never commit user data or logs)
+/App/PocketFeeds/cache-*.json
+/App/PocketFeeds/comments-*.json
+/App/PocketFeeds/thread-*.json
+/App/PocketFeeds/thumb-*.img
+/App/PocketFeeds/media-*.img
+/App/PocketFeeds/*.log
+/App/PocketFeeds/*.log.1
+/App/PocketFeeds/*.tmp
+/App/PocketFeeds/.rss-curl-*
+/App/PocketFeeds/.resource-curl-*
+/App/PocketFeeds/.embed-curl-*

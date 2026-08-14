@@ -1,0 +1,6 @@
+{
+  "label": "PocketFeeds",
+  "icon": "/mnt/SDCARD/Icons/Default/app/ereader.png",
+  "launch": "launch.sh",
+  "description": "Public community feed reader"
+}

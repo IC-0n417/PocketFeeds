@@ -1,0 +1,6 @@
+all
+popular
+MiyooMini
+SBCGaming
+retrogaming
+linux_gaming
